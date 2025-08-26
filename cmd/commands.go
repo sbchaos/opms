@@ -11,6 +11,7 @@ import (
 	"github.com/sbchaos/opms/cmd/optimus"
 	"github.com/sbchaos/opms/cmd/oss"
 	"github.com/sbchaos/opms/cmd/profiles"
+	"github.com/sbchaos/opms/cmd/query"
 	"github.com/sbchaos/opms/lib/config"
 )
 
@@ -41,6 +42,7 @@ func New(cfg *config.Config) *cli.Command {
 		drive.NewDriveCommand(cfg),
 		gsheet.NewGsheetsCommand(cfg),
 		airflow.NewAirflowCommand(cfg),
+		query.NewQueryCommand(cfg),
 	)
 
 	return cmd
