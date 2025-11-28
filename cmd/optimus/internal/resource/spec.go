@@ -24,3 +24,26 @@ func ConvertSpecTo[T any](ys *YamlSpec) (*T, error) {
 	}
 	return &spec, nil
 }
+
+type Table struct {
+	Name     string `mapstructure:"name,omitempty"`
+	Project  string `mapstructure:"project,omitempty"`
+	Database string `mapstructure:"database,omitempty"`
+
+	Description string `mapstructure:"description,omitempty"`
+	Schema      Schema `mapstructure:"schema,omitempty"`
+
+	ExtraConfig map[string]interface{} `mapstructure:",remain"`
+}
+
+type View struct {
+	Name     string `mapstructure:"name,omitempty"`
+	Project  string `mapstructure:"project,omitempty"`
+	Database string `mapstructure:"database,omitempty"`
+
+	Description string   `mapstructure:"description,omitempty"`
+	Columns     []string `mapstructure:"columns,omitempty"`
+	ViewQuery   string   `mapstructure:"view_query,omitempty"`
+
+	ExtraConfig map[string]interface{} `mapstructure:",remain"`
+}

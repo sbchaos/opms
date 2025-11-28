@@ -65,7 +65,7 @@ func Format(w io.Writer, r io.Reader, indent string, colorize bool) error {
 				}
 			}
 		default:
-			b, err := marshalJSON(tt)
+			b, err := MarshalJSON(tt)
 			if err != nil {
 				return err
 			}
@@ -127,8 +127,8 @@ func Format(w io.Writer, r io.Reader, indent string, colorize bool) error {
 	return nil
 }
 
-// marshalJSON works like json.Marshal, but with HTML-escaping disabled.
-func marshalJSON(v interface{}) ([]byte, error) {
+// MarshalJSON works like json.Marshal, but with HTML-escaping disabled.
+func MarshalJSON(v interface{}) ([]byte, error) {
 	buf := bytes.Buffer{}
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

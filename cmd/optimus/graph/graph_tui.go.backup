@@ -1,0 +1,956 @@
+package graph
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/sbchaos/opms/lib/graph"
+	"github.com/sbchaos/opms/lib/tui"
+)
+
+// GraphModel is the Bubble Tea model for interactive graph navigation
+type GraphModel struct {
+	graph        *graph.Graph
+	tables       []*graph.TableVertex // cached sorted table list
+	tablesPanel  *tui.ListPanel       // Panel for displaying tables
+	columnsPanel *tui.ListPanel       // Panel for displaying columns
+	mode         string               // current view mode: "tables", "columns"
+	output       string               // command output
+	showDetails  bool                 // whether to show details panel on right
+	detailsMode  string               // type of details: "show", "upstream", "downstream", "predecessor", "successor"
+	width        int                  // terminal width
+	height       int                  // terminal height
+}
+
+func NewGraphModel(g *graph.Graph) *GraphModel {
+	tables := g.GetAllTables()
+
+	// Calculate max project name length for alignment
+	maxProjectLen := 7
+	for _, t := range tables {
+		parts := strings.Split(t.Name, ".")
+		if len(parts) >= 1 && len(parts[0]) > maxProjectLen {
+			maxProjectLen = len(parts[0])
+		}
+	}
+
+	// Create table items
+	tableItems := make([]tui.ListItem, len(tables))
+	for i, t := range tables {
+		tableItems[i] = &TableListItem{
+			Table:         t,
+			MaxProjectLen: maxProjectLen,
+			NameSpacing:   80, // Will be adjusted on resize
+		}
+	}
+
+	// Create tables panel
+	tablesPanel := tui.NewListPanel(tui.ListPanelConfig{
+		Title: "tables",
+		TitleFormatter: func(filtered, total int) string {
+			if filtered < total {
+				return fmt.Sprintf(" tables(filtered)[%d/%d] ", filtered, total)
+			}
+			return fmt.Sprintf(" tables(all)[%d] ", total)
+		},
+		HeaderLine:   fmt.Sprintf("%-*s  NAME%*s COLUMNS", maxProjectLen, "PROJECT", 80-maxProjectLen-15, ""),
+		EmptyMessage: "No tables found",
+		NoResultsMessage: func(query string) string {
+			return fmt.Sprintf("No tables found matching '%s'", query)
+		},
+	})
+	tablesPanel.SetItems(tableItems)
+
+	// Create columns panel (empty initially)
+	columnsPanel := tui.NewListPanel(tui.ListPanelConfig{
+		Title:        "columns",
+		HeaderLine:   "IDX  NAME                              TYPE          INCOMING  OUTGOING",
+		EmptyMessage: "No columns found in table.",
+		NoResultsMessage: func(query string) string {
+			return fmt.Sprintf("No columns found matching '%s'", query)
+		},
+	})
+
+	return &GraphModel{
+		graph:        g,
+		tables:       tables,
+		tablesPanel:  tablesPanel,
+		columnsPanel: columnsPanel,
+		mode:         "tables",
+		showDetails:  false,
+		width:        120,
+		height:       40,
+	}
+}
+
+func (m *GraphModel) Init() tea.Cmd {
+	return nil
+}
+
+func (m *GraphModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.tablesPanel.SetSize(msg.Width, msg.Height)
+		m.columnsPanel.SetSize(msg.Width, msg.Height)
+		return m, nil
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "ctrl+c", "q":
+			return m, tea.Quit
+		}
+
+		if m.mode == "tables" {
+			// Handle table-specific keys
+			switch msg.String() {
+			case "enter":
+				// Switch to columns view
+				selectedItem := m.tablesPanel.GetSelectedItem()
+				if selectedItem != nil {
+					tableItem := selectedItem.(*TableListItem)
+					m.mode = "columns"
+					m.loadColumnsForTable(tableItem.Table)
+					m.output = ""
+				}
+				return m, nil
+			case "ctrl+d":
+				m.showDetails = !m.showDetails
+				return m, nil
+			default:
+				// Delegate to panel
+				m.tablesPanel.HandleKeyPress(msg)
+			}
+		} else if m.mode == "columns" {
+			// Handle column-specific keys
+			switch msg.String() {
+			case "esc":
+				m.mode = "tables"
+				m.showDetails = false
+				m.output = ""
+				return m, nil
+			case "s":
+				m.showDetails = true
+				m.detailsMode = "show"
+				m.output = m.showColumn()
+				return m, nil
+			case "p":
+				m.showDetails = true
+				m.detailsMode = "predecessor"
+				m.output = m.predecessorColumn()
+				return m, nil
+			case "x":
+				m.showDetails = true
+				m.detailsMode = "successor"
+				m.output = m.successorColumn()
+				return m, nil
+			case "d":
+				m.showDetails = true
+				m.detailsMode = "downstream"
+				m.output = m.downstreamColumn()
+				return m, nil
+			case "u":
+				m.showDetails = true
+				m.detailsMode = "upstream"
+				m.output = m.upstreamColumn()
+				return m, nil
+			case "ctrl+d":
+				m.showDetails = !m.showDetails
+				return m, nil
+			default:
+				// Delegate to panel
+				m.columnsPanel.HandleKeyPress(msg)
+			}
+		}
+			case "down", "j":
+				if m.cursor < len(tables)-1 {
+					m.cursor++
+					maxVisibleRows := m.height - 10
+					if m.cursor >= m.scrollOffset+maxVisibleRows {
+						m.scrollOffset++
+					}
+				}
+			case "shift+up":
+				maxVisibleRows := m.height - 10
+				m.cursor -= maxVisibleRows
+				if m.cursor < 0 {
+					m.cursor = 0
+				}
+				m.scrollOffset = m.cursor
+			case "shift+down":
+				maxVisibleRows := m.height - 10
+				m.cursor += maxVisibleRows
+				if m.cursor >= len(tables) {
+					m.cursor = len(tables) - 1
+				}
+				m.scrollOffset = m.cursor - maxVisibleRows + 1
+				if m.scrollOffset < 0 {
+					m.scrollOffset = 0
+				}
+			case "enter":
+				m.mode = "columns"
+				if m.cursor >= 0 && m.cursor < len(tables) {
+					if len(tables[m.cursor].Columns) > 0 {
+						m.colIdx = 0
+						m.colScroll = 0 // Reset column scroll
+					} else {
+						m.colIdx = -1
+					}
+				} else {
+					m.colIdx = -1
+				}
+				m.output = ""
+			}
+		} else if m.mode == "columns" {
+			switch msg.String() {
+			case "up", "k":
+				if m.colIdx > 0 {
+					m.colIdx--
+					if m.colIdx < m.colScroll {
+						m.colScroll = m.colIdx
+					}
+				}
+			case "down", "j":
+				if m.cursor >= 0 && m.cursor < len(tables) {
+					cols := tables[m.cursor].Columns
+					if m.colIdx < len(cols)-1 {
+						m.colIdx++
+						maxVisibleRows := m.height - 10
+						if m.colIdx >= m.colScroll+maxVisibleRows {
+							m.colScroll++
+						}
+					}
+				}
+			case "shift+up":
+				maxVisibleRows := m.height - 10
+				m.colIdx -= maxVisibleRows
+				if m.colIdx < 0 {
+					m.colIdx = 0
+				}
+				m.colScroll = m.colIdx
+			case "shift+down":
+				if m.cursor >= 0 && m.cursor < len(tables) {
+					cols := tables[m.cursor].Columns
+					maxVisibleRows := m.height - 10
+					m.colIdx += maxVisibleRows
+					if m.colIdx >= len(cols) {
+						m.colIdx = len(cols) - 1
+					}
+					m.colScroll = m.colIdx - maxVisibleRows + 1
+					if m.colScroll < 0 {
+						m.colScroll = 0
+					}
+				}
+			case "esc":
+				m.mode = "tables"
+				m.showDetails = false
+				m.output = ""
+			case "s":
+				m.showDetails = true
+				m.detailsMode = "show"
+				m.output = m.showColumn()
+			case "p":
+				m.showDetails = true
+				m.detailsMode = "predecessor"
+				m.output = m.predecessorColumn()
+			case "x":
+				m.showDetails = true
+				m.detailsMode = "successor"
+				m.output = m.successorColumn()
+			case "d":
+				m.showDetails = true
+				m.detailsMode = "downstream"
+				m.output = m.downstreamColumn()
+			case "u":
+				m.showDetails = true
+				m.detailsMode = "upstream"
+				m.output = m.upstreamColumn()
+			}
+		}
+
+		switch msg.String() {
+		case "ctrl+d":
+			m.showDetails = !m.showDetails
+		}
+	}
+	return m, nil
+}
+
+func (m *GraphModel) View() string {
+	tables := m.getActiveTables()
+
+	var view strings.Builder
+
+	// Render header
+	view.WriteString(m.renderHeader())
+
+	// Render shortcuts
+	view.WriteString(m.renderShortcuts())
+
+	// If no tables at all (not filtered), show empty message
+	if len(m.tables) == 0 {
+		return view.String() + m.renderEmpty()
+	}
+
+	// If search is active but no results, still render the box with 0 results
+	if len(tables) == 0 && m.searchQuery != "" {
+		view.WriteString(m.renderMainView(tables))
+		view.WriteString(m.renderStatusBar())
+		return view.String()
+	}
+
+	// Normal rendering with results
+
+	// Render shortcuts
+	view.WriteString(m.renderShortcuts())
+
+	// Render main content (with or without details panel)
+	if m.showDetails {
+		view.WriteString(m.renderSplitView(tables))
+	} else {
+		view.WriteString(m.renderMainView(tables))
+	}
+
+	// Render status bar
+	view.WriteString(m.renderStatusBar())
+
+	return view.String()
+}
+
+func (m *GraphModel) renderEmpty() string {
+	return "No tables found in graph. Press q to quit."
+}
+
+func (m *GraphModel) renderHeader() string {
+	var left, right strings.Builder
+
+	// Left side: context
+	left.WriteString("Context: opms\n")
+	left.WriteString("User:    dev\n")
+	left.WriteString("Graph Rev: 1.0\n")
+
+	// Right side: shortcuts (simplified for now)
+	if m.mode == "tables" {
+		right.WriteString("<Enter> select\n")
+		right.WriteString("<q> quit\n")
+	} else {
+		right.WriteString("<Esc> back\n")
+		right.WriteString("<s> show\n")
+	}
+
+	// Combine with padding
+	leftLines := strings.Split(left.String(), "\n")
+	rightLines := strings.Split(right.String(), "\n")
+	maxLines := len(leftLines)
+	if len(rightLines) > maxLines {
+		maxLines = len(rightLines)
+	}
+
+	var header strings.Builder
+	for i := 0; i < maxLines; i++ {
+		leftLine := ""
+		if i < len(leftLines) {
+			leftLine = leftLines[i]
+		}
+		rightLine := ""
+		if i < len(rightLines) {
+			rightLine = rightLines[i]
+		}
+		padding := m.width - len(leftLine) - len(rightLine)
+		if padding < 1 {
+			padding = 1
+		}
+		header.WriteString(leftLine + strings.Repeat(" ", padding) + rightLine + "\n")
+	}
+
+	return header.String()
+}
+
+func (m *GraphModel) renderShortcuts() string {
+	var shortcuts strings.Builder
+
+	if m.mode == "tables" {
+		if m.searchQuery != "" {
+			shortcuts.WriteString("<↑/↓> move   <Esc> clear search   <Backspace> delete char   <Type> to refine   <q> quit\n")
+		} else {
+			shortcuts.WriteString("<↑/↓> move   <Shift+↑/↓> page   </> or <Type> search   <?>  Help   <q> quit\n")
+		}
+	} else if m.mode == "columns" {
+		shortcuts.WriteString("<Esc> back   <↑/↓> move   <Shift+↑/↓> page   <s> show   <p> pred   <x> succ   <d> down   <u> up   <q> quit\n")
+	}
+
+	return shortcuts.String()
+}
+
+func (m *GraphModel) renderMainView(tables []*graph.TableVertex) string {
+	var view strings.Builder
+	maxVisibleRows := m.height - 10 // Header/footer lines
+	if maxVisibleRows < 5 {
+		maxVisibleRows = 5
+	}
+
+	if m.mode == "tables" {
+		view.WriteString(m.renderTablesView(tables, m.width))
+	} else if m.mode == "columns" {
+		view.WriteString(m.renderColumnsView(tables, m.width))
+	}
+
+	// Pad with empty lines to maintain consistent height
+	renderedLines := strings.Count(view.String(), "\n")
+	for i := renderedLines; i < maxVisibleRows+4; i++ { // +4 for borders/header
+		view.WriteString("\n")
+	}
+
+	return view.String()
+}
+
+func (m *GraphModel) renderSplitView(tables []*graph.TableVertex) string {
+	var view strings.Builder
+
+	leftWidth := m.width * 60 / 100
+	rightWidth := m.width - leftWidth - 3 // 3 for separator
+
+	// Get left and right content
+	var leftLines, rightLines []string
+
+	if m.mode == "columns" {
+		leftLines = m.getColumnsLines(tables, leftWidth)
+		rightLines = m.getDetailsLines(rightWidth)
+	} else {
+		leftLines = m.getTablesLines(tables, leftWidth)
+		rightLines = []string{}
+	}
+
+	// Helper to get visible length (excluding ANSI codes if any)
+	visibleLen := func(s string) int {
+		return len(s)
+	}
+
+	// Helper to pad a string to exact width
+	padToWidth := func(s string, w int) string {
+		vLen := visibleLen(s)
+		if vLen >= w {
+			return s[:w]
+		}
+		return s + strings.Repeat(" ", w-vLen)
+	}
+
+	// Merge left and right with separator
+	maxLines := len(leftLines)
+	if len(rightLines) > maxLines {
+		maxLines = len(rightLines)
+	}
+
+	for i := 0; i < maxLines; i++ {
+		// Left side - pad to exact width
+		leftLine := ""
+		if i < len(leftLines) {
+			leftLine = leftLines[i]
+		}
+		view.WriteString(padToWidth(leftLine, leftWidth))
+
+		// Separator
+		view.WriteString(" │ ")
+
+		// Right side
+		if i < len(rightLines) {
+			view.WriteString(rightLines[i])
+		}
+
+		view.WriteString("\n")
+	}
+
+	return view.String()
+}
+
+func (m *GraphModel) renderTablesView(tables []*graph.TableVertex, width int) string {
+	var view strings.Builder
+
+	pad := func(s string, w int) string {
+		if len(s) >= w {
+			return s[:w]
+		}
+		return s + strings.Repeat(" ", w-len(s))
+	}
+
+	// Calculate visible window based on terminal height
+	maxVisibleRows := m.height - 10
+	if maxVisibleRows < 5 {
+		maxVisibleRows = 5
+	}
+
+	// Use scroll offset with proper bounds checking
+	startIdx := m.scrollOffset
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if startIdx > len(tables)-1 {
+		startIdx = len(tables) - 1
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+
+	endIdx := startIdx + maxVisibleRows
+	if endIdx > len(tables) {
+		endIdx = len(tables)
+	}
+
+	// Calculate max project name length for alignment
+	maxProjectLen := m.getMaxProjectNameLength()
+	if maxProjectLen < 7 {
+		maxProjectLen = 7 // minimum for "PROJECT" header
+	}
+
+	// Top border with title (k9s style)
+	title := fmt.Sprintf(" tables(all)[%d] ", len(tables))
+	if m.searchQuery != "" || m.filteredTables != nil {
+		title = fmt.Sprintf(" tables(filtered)[%d/%d] ", len(tables), len(m.tables))
+	}
+	borderLen := width - len(title) - 2
+	leftBorder := borderLen / 2
+	rightBorder := borderLen - leftBorder
+	view.WriteString("┌" + strings.Repeat("─", leftBorder) + title + strings.Repeat("─", rightBorder) + "┐\n")
+
+	// Header row with box drawing - PROJECT instead of NAMESPACE, aligned columns
+	headerFmt := fmt.Sprintf("│ %%-%ds  NAME%%s COLUMNS", maxProjectLen)
+	nameSpacing := width - maxProjectLen - 15 // 15 for "│ ", "  NAME", and " COLUMNS │"
+	if nameSpacing < 40 {
+		nameSpacing = 40
+	}
+	header := fmt.Sprintf(headerFmt, "PROJECT", strings.Repeat(" ", nameSpacing-40))
+	view.WriteString(pad(header, width-2) + " │\n")
+
+	// If no results, show message
+	if len(tables) == 0 {
+		emptyMsg := "No tables found"
+		if m.searchQuery != "" {
+			emptyMsg = fmt.Sprintf("No tables found matching '%s'", m.searchQuery)
+		}
+		// Add empty rows to maintain box height
+		for i := 0; i < maxVisibleRows; i++ {
+			if i == maxVisibleRows/2 {
+				// Center the message vertically
+				view.WriteString("│ " + pad(emptyMsg, width-4) + " │\n")
+			} else {
+				view.WriteString("│ " + pad("", width-4) + " │\n")
+			}
+		}
+	} else {
+		// Render visible tables
+		for i := startIdx; i < endIdx; i++ {
+			t := tables[i]
+			cursor := " "
+			if i == m.cursor {
+				cursor = "●" // Use filled circle like k9s
+			}
+
+			// Extract project and name
+			parts := strings.Split(t.Name, ".")
+			project := "default"
+			name := t.Name
+			if len(parts) >= 2 {
+				project = parts[0]
+				name = strings.Join(parts[1:], ".")
+			}
+
+			// Format line with proper alignment
+			lineFmt := fmt.Sprintf("%%s %%-%ds  %%-%ds %%d", maxProjectLen, nameSpacing-2)
+			line := fmt.Sprintf(lineFmt, cursor, project, name, len(t.Columns))
+			view.WriteString("│ " + pad(line, width-4) + " │\n")
+		}
+	}
+
+	// Bottom border
+	view.WriteString("└" + strings.Repeat("─", width-2) + "┘\n")
+
+	// Add indicator if there are more tables above or below
+	if startIdx > 0 {
+		indicator := fmt.Sprintf("  ▲ %d more above...", startIdx)
+		view.WriteString(pad(indicator, width) + "\n")
+	}
+	if endIdx < len(tables) {
+		indicator := fmt.Sprintf("  ▼ %d more below...", len(tables)-endIdx)
+		view.WriteString(pad(indicator, width) + "\n")
+	}
+
+	// Show search query if active
+	if m.searchQuery != "" {
+		view.WriteString("\n")
+		view.WriteString(fmt.Sprintf("Search: %s_", m.searchQuery))
+		if len(tables) == 0 {
+			view.WriteString("\n\nPress ESC to clear search or type to refine.")
+		}
+	}
+
+	return view.String()
+}
+
+func (m *GraphModel) renderColumnsView(tables []*graph.TableVertex, width int) string {
+	var view strings.Builder
+
+	pad := func(s string, w int) string {
+		if len(s) >= w {
+			return s[:w]
+		}
+		return s + strings.Repeat(" ", w-len(s))
+	}
+
+	if m.cursor < 0 || m.cursor >= len(tables) {
+		return "Invalid table selection. Press Esc to go back."
+	}
+
+	t := tables[m.cursor]
+
+	if len(t.Columns) == 0 {
+		view.WriteString(pad("No columns found in table.", width) + "\n")
+		return view.String()
+	}
+
+	colIdx := m.colIdx
+	if colIdx < 0 {
+		colIdx = 0
+	}
+	if colIdx >= len(t.Columns) {
+		colIdx = len(t.Columns) - 1
+	}
+
+	// Calculate visible window based on terminal height
+	maxVisibleRows := m.height - 10
+	if maxVisibleRows < 5 {
+		maxVisibleRows = 5
+	}
+
+	// Use scroll offset with proper bounds checking
+	startIdx := m.colScroll
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if startIdx > len(t.Columns)-1 {
+		startIdx = len(t.Columns) - 1
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+
+	endIdx := startIdx + maxVisibleRows
+	if endIdx > len(t.Columns) {
+		endIdx = len(t.Columns)
+	}
+
+	// Top border with title (k9s style)
+	title := fmt.Sprintf(" columns(%s)[%d] ", t.Name, len(t.Columns))
+	borderLen := width - len(title) - 2
+	if borderLen < 0 {
+		borderLen = 0
+	}
+	leftBorder := borderLen / 2
+	rightBorder := borderLen - leftBorder
+	view.WriteString("┌" + strings.Repeat("─", leftBorder) + title + strings.Repeat("─", rightBorder) + "┐\n")
+
+	// Header row with box drawing
+	view.WriteString("│ " + pad("IDX  NAME                              TYPE          INCOMING  OUTGOING", width-4) + " │\n")
+
+	// Render only visible columns
+	for i := startIdx; i < endIdx; i++ {
+		col := t.Columns[i]
+		cursor := " "
+		if i == colIdx {
+			cursor = "●" // Use filled circle like k9s
+		}
+
+		// Display index starting from 1 instead of 0
+		displayIdx := i + 1
+		line := fmt.Sprintf("%s %-3d %-35s %-13s %-9d %-8d", cursor, displayIdx, col.Name, col.Type, len(col.Incoming), len(col.Outgoing))
+		view.WriteString("│ " + pad(line, width-4) + " │\n")
+	}
+
+	// Bottom border
+	view.WriteString("└" + strings.Repeat("─", width-2) + "┘\n")
+
+	// Add indicator if there are more columns above or below - with padding for split view
+	if startIdx > 0 {
+		indicator := fmt.Sprintf("  ▲ %d more above...", startIdx)
+		view.WriteString(pad(indicator, width) + "\n")
+	}
+	if endIdx < len(t.Columns) {
+		indicator := fmt.Sprintf("  ▼ %d more below...", len(t.Columns)-endIdx)
+		view.WriteString(pad(indicator, width) + "\n")
+	}
+
+	return view.String()
+}
+
+func (m *GraphModel) getTablesLines(tables []*graph.TableVertex, width int) []string {
+	content := m.renderTablesView(tables, width)
+	lines := strings.Split(content, "\n")
+
+	// Remove empty trailing line if present
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+
+	return lines
+}
+
+func (m *GraphModel) getColumnsLines(tables []*graph.TableVertex, width int) []string {
+	content := m.renderColumnsView(tables, width)
+	lines := strings.Split(content, "\n")
+
+	// Remove empty trailing line if present
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+
+	// When in split view, remove the scroll indicators (▲ and ▼ lines)
+	// These are the last 1-2 lines that start with spaces
+	if m.showDetails {
+		filtered := make([]string, 0, len(lines))
+		for _, line := range lines {
+			// Skip lines that are scroll indicators (start with "  ▲" or "  ▼")
+			if !strings.HasPrefix(line, "  ▲") && !strings.HasPrefix(line, "  ▼") {
+				filtered = append(filtered, line)
+			}
+		}
+		return filtered
+	}
+
+	return lines
+}
+
+func (m *GraphModel) getDetailsLines(width int) []string {
+	var lines []string
+
+	pad := func(s string, w int) string {
+		if len(s) >= w {
+			return s[:w]
+		}
+		return s + strings.Repeat(" ", w-len(s))
+	}
+
+	// Title based on details mode
+	title := "Details"
+	switch m.detailsMode {
+	case "show":
+		title = "Column Details"
+	case "upstream":
+		title = "Upstream Lineage"
+	case "downstream":
+		title = "Downstream Lineage"
+	case "predecessor":
+		title = "Predecessors"
+	case "successor":
+		title = "Successors"
+	}
+
+	lines = append(lines, pad(title, width))
+	lines = append(lines, strings.Repeat("─", width))
+
+	if m.output != "" {
+		outputLines := strings.Split(m.output, "\n")
+		for _, line := range outputLines {
+			lines = append(lines, pad(line, width))
+		}
+	} else {
+		lines = append(lines, pad("No data", width))
+	}
+
+	return lines
+}
+
+func (m *GraphModel) renderStatusBar() string {
+	var status strings.Builder
+
+	// k9s style status bar - just the mode indicator without separator
+	if m.mode == "tables" {
+		status.WriteString("  <tables>\n")
+	} else if m.mode == "columns" {
+		status.WriteString("  <columns>\n")
+	}
+
+	return status.String()
+}
+
+func (m *GraphModel) showColumn() string {
+	tables := m.tables
+	if m.cursor < 0 || m.cursor >= len(tables) {
+		return "Invalid table selection."
+	}
+	t := tables[m.cursor]
+	if m.colIdx < 0 || m.colIdx >= len(t.Columns) {
+		return "Invalid column selection."
+	}
+	col := t.Columns[m.colIdx]
+	return fmt.Sprintf("Column: %s\nType: %s\nDescription: %s\nIncoming: %d\nOutgoing: %d", col.Name, col.Type, col.Description, len(col.Incoming), len(col.Outgoing))
+}
+
+func (m *GraphModel) predecessorColumn() string {
+	tables := m.tables
+	if m.cursor < 0 || m.cursor >= len(tables) {
+		return "Invalid table selection."
+	}
+	t := tables[m.cursor]
+	if m.colIdx < 0 || m.colIdx >= len(t.Columns) {
+		return "Invalid column selection."
+	}
+	col := t.Columns[m.colIdx]
+	var out string
+	for _, e := range col.Incoming {
+		if src := e.SourceColumn(); src != nil {
+			out += fmt.Sprintf("%s.%s\n", src.Table.Name, src.Name)
+		}
+	}
+	if out == "" {
+		out = "No predecessors."
+	}
+	return out
+}
+
+func (m *GraphModel) successorColumn() string {
+	tables := m.tables
+	if m.cursor < 0 || m.cursor >= len(tables) {
+		return "Invalid table selection."
+	}
+	t := tables[m.cursor]
+	if m.colIdx < 0 || m.colIdx >= len(t.Columns) {
+		return "Invalid column selection."
+	}
+	col := t.Columns[m.colIdx]
+	var out string
+	for _, e := range col.Outgoing {
+		if dst := e.DestinationColumn(); dst != nil {
+			out += fmt.Sprintf("%s.%s\n", dst.Table.Name, dst.Name)
+		}
+	}
+	if out == "" {
+		out = "No successors."
+	}
+	return out
+}
+
+func (m *GraphModel) downstreamColumn() string {
+	tables := m.tables
+	if m.cursor < 0 || m.cursor >= len(tables) {
+		return "Invalid table selection."
+	}
+	t := tables[m.cursor]
+	if m.colIdx < 0 || m.colIdx >= len(t.Columns) {
+		return "Invalid column selection."
+	}
+	col := t.Columns[m.colIdx]
+	type colLevel struct {
+		Col   *graph.Column
+		Level int
+	}
+	visited := make(map[*graph.Column]bool)
+	queue := []colLevel{{Col: col, Level: 1}}
+	var out string
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		if visited[curr.Col] {
+			continue
+		}
+		visited[curr.Col] = true
+		out += fmt.Sprintf("Level %d: %s.%s\n", curr.Level, curr.Col.Table.Name, curr.Col.Name)
+		for _, e := range curr.Col.Outgoing {
+			if dst := e.DestinationColumn(); dst != nil && !visited[dst] {
+				queue = append(queue, colLevel{Col: dst, Level: curr.Level + 1})
+			}
+		}
+	}
+	if out == "" {
+		out = "No downstream lineage."
+	}
+	return out
+}
+
+func (m *GraphModel) upstreamColumn() string {
+	tables := m.tables
+	if m.cursor < 0 || m.cursor >= len(tables) {
+		return "Invalid table selection."
+	}
+	t := tables[m.cursor]
+	if m.colIdx < 0 || m.colIdx >= len(t.Columns) {
+		return "Invalid column selection."
+	}
+	col := t.Columns[m.colIdx]
+	type colLevel struct {
+		Col   *graph.Column
+		Level int
+	}
+	visited := make(map[*graph.Column]bool)
+	queue := []colLevel{{Col: col, Level: 1}}
+	var out string
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		if visited[curr.Col] {
+			continue
+		}
+		visited[curr.Col] = true
+		out += fmt.Sprintf("Level %d: %s.%s\n", curr.Level, curr.Col.Table.Name, curr.Col.Name)
+		for _, e := range curr.Col.Incoming {
+			if src := e.SourceColumn(); src != nil && !visited[src] {
+				queue = append(queue, colLevel{Col: src, Level: curr.Level + 1})
+			}
+		}
+	}
+	if out == "" {
+		out = "No upstream lineage."
+	}
+	return out
+}
+
+// applySearch filters tables based on search query
+func (m *GraphModel) applySearch() {
+	if m.searchQuery == "" {
+		m.filteredTables = nil
+		return
+	}
+
+	query := strings.ToLower(m.searchQuery)
+	filtered := make([]*graph.TableVertex, 0)
+	for _, t := range m.tables {
+		if strings.Contains(strings.ToLower(t.Name), query) {
+			filtered = append(filtered, t)
+		}
+	}
+	m.filteredTables = filtered
+}
+
+// getActiveTables returns either filtered tables or all tables
+func (m *GraphModel) getActiveTables() []*graph.TableVertex {
+	if m.filteredTables != nil {
+		return m.filteredTables
+	}
+	return m.tables
+}
+
+// getMaxProjectNameLength returns the length of the longest project name
+func (m *GraphModel) getMaxProjectNameLength() int {
+	maxLen := 7 // minimum for "PROJECT" header
+	tables := m.getActiveTables()
+	for _, t := range tables {
+		parts := strings.Split(t.Name, ".")
+		if len(parts) >= 1 {
+			if len(parts[0]) > maxLen {
+				maxLen = len(parts[0])
+			}
+		}
+	}
+	return maxLen
+}
+
+func RunGraphTUI(g *graph.Graph) error {
+	model := NewGraphModel(g)
+	p := tea.NewProgram(model, tea.WithAltScreen())
+	_, err := p.Run()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
+		return err
+	}
+	return nil
+}

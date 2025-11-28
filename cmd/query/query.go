@@ -15,6 +15,8 @@ func NewQueryCommand(cfg *config.Config) *cobra.Command {
 
 	cmd.AddCommand(
 		NewTestParserCommand(cfg),
+		//NewTransformCommand(cfg),
+		//NewMergeCommand(cfg),
 	)
 	return cmd
 }
